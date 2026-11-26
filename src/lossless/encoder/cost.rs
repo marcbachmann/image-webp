@@ -2,8 +2,7 @@
 //! `enc/backward_references_cost_enc.c`).
 
 use super::backward_refs::{
-    with_kept,
-    distance_to_plane_code, BackwardRefs, ColorCache, HashChain, PixOrCopy, MAX_LENGTH,
+    distance_to_plane_code, with_kept, BackwardRefs, CacheHits, HashChain, PixOrCopy, MAX_LENGTH,
     MAX_LENGTH_BITS,
 };
 use super::entropy::{fast_log2, prefix_encode_bits, LOG_2_PRECISION_BITS};
@@ -89,18 +88,11 @@ impl CostModel {
     }
 }
 
-/// The cost of coding `color` as a literal or cache index, updating the cache as libwebp's
-/// `AddSingleLiteralWithCostModel`. The costs are nonnegative, so `DivRound` is a
-/// rounded-up-at-half division.
 #[inline(always)]
-fn single_literal_cost(color: u32, cache: &mut Option<Box<ColorCache>>, m: &CostModel) -> i64 {
-    let ix = cache.as_ref().and_then(|cc| cc.contains(color));
-    if let Some(ix) = ix {
+fn single_literal_cost(color: u32, hit: Option<u32>, m: &CostModel) -> i64 {
+    if let Some(ix) = hit {
         m.cache_hit[ix as usize & ((1 << MAX_COLOR_CACHE_BITS) - 1)]
     } else {
-        if let Some(cc) = cache {
-            cc.insert(color);
-        }
         (m.literal_cost(color) * 82 + 50) / 100
     }
 }
@@ -477,11 +469,13 @@ impl CostManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn distance_only(
     xsize: u32,
     ysize: u32,
     argb: &[u32],
     cache_bits: u32,
+    hits: &CacheHits,
     hash_chain: &HashChain,
     refs: &BackwardRefs,
     dist_array: &mut [u16],
@@ -491,7 +485,6 @@ fn distance_only(
     let dist_array = &mut dist_array[..pix_count];
     let offset_length = &hash_chain.offset_length[..pix_count];
     let m = CostModel::build(xsize, cache_bits, refs);
-    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     let kept = with_kept(|k| std::mem::take(&mut k.cost)).unwrap_or_default();
     let mut cm = CostManager::new(pix_count, &m, kept);
     let mut offset_prev: i64 = -1;
@@ -505,14 +498,15 @@ fn distance_only(
         index: 0,
     };
 
-    let mut prev_cost = single_literal_cost(argb[0], &mut cache, &m);
+    let mut prev_cost = single_literal_cost(argb[0], hits.index(0, argb[0], cache_bits), &m);
     cm.costs[0] = prev_cost;
     dist_array[0] = 1;
     for i in 1..pix_count {
         let offset = offset_length[i] >> MAX_LENGTH_BITS;
         let len = (offset_length[i] & ((1 << MAX_LENGTH_BITS) - 1)) as i32;
         let mut cost = cm.costs[i];
-        let literal = prev_cost + single_literal_cost(argb[i], &mut cache, &m);
+        let literal =
+            prev_cost + single_literal_cost(argb[i], hits.index(i, argb[i], cache_bits), &m);
         if cost > literal {
             cost = literal;
             dist_array[i] = 1;
@@ -580,11 +574,13 @@ fn distance_only(
 
 /// `VP8LBackwardReferencesTraceBackwards`: the cheapest path through `hash_chain`'s
 /// matches under the cost model of `refs_src`, into `refs_dst`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_backwards(
     xsize: u32,
     ysize: u32,
     argb: &[u32],
     cache_bits: u32,
+    hits: &CacheHits,
     hash_chain: &HashChain,
     refs_src: &BackwardRefs,
     refs_dst: &mut BackwardRefs,
@@ -598,6 +594,7 @@ pub(crate) fn trace_backwards(
         ysize,
         argb,
         cache_bits,
+        hits,
         hash_chain,
         refs_src,
         &mut dist_array,
@@ -610,7 +607,6 @@ pub(crate) fn trace_backwards(
         dist_array[path_start] = k;
         cur -= k as isize;
     }
-    let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
     refs_dst.clear();
     let mut i = 0usize;
     for &len in &dist_array[path_start..] {
@@ -618,22 +614,11 @@ pub(crate) fn trace_backwards(
         if len != 1 {
             let offset = hash_chain.offset(i);
             refs_dst.push(PixOrCopy::copy(offset, len as u32));
-            if let Some(cc) = &mut cache {
-                for &p in &argb[i..i + len] {
-                    cc.insert(p);
-                }
-            }
             i += len;
         } else {
-            let idx = cache.as_ref().and_then(|cc| cc.contains(argb[i]));
-            let v = match idx {
-                Some(idx) => PixOrCopy::cache_idx(idx),
-                None => {
-                    if let Some(cc) = &mut cache {
-                        cc.insert(argb[i]);
-                    }
-                    PixOrCopy::literal(argb[i])
-                }
+            let v = match hits.index(i, argb[i], cache_bits) {
+                Some(key) => PixOrCopy::cache_idx(key),
+                None => PixOrCopy::literal(argb[i]),
             };
             refs_dst.push(v);
             i += 1;
