@@ -1,6 +1,8 @@
 //! Symbol histograms and their clustering into the histogram image (libwebp's
 //! `enc/histogram_enc.c`).
 
+use std::cell::OnceCell;
+
 use super::backward_refs::{PixOrCopy, PixOrCopyMode};
 use super::entropy::*;
 use super::{NUM_DISTANCE_CODES, NUM_LENGTH_CODES, NUM_LITERAL_CODES};
@@ -36,6 +38,7 @@ pub(crate) struct Histogram {
     trivial_symbol: [u16; 5],
     bit_cost: u64,
     costs: [u64; 5],
+    summaries: [OnceCell<PopulationSummary>; 5],
     is_used: [bool; 5],
     bin_id: u16,
 }
@@ -52,6 +55,7 @@ impl Histogram {
             trivial_symbol: [NON_TRIVIAL_SYM; 5],
             bit_cost: 0,
             costs: [0; 5],
+            summaries: Default::default(),
             is_used: [true; 5],
             bin_id: 0,
         }
@@ -68,6 +72,7 @@ impl Histogram {
         self.is_used = [true; 5];
         self.bit_cost = 0;
         self.costs = [0; 5];
+        self.summaries = Default::default();
         self.bin_id = 0;
     }
 
@@ -147,7 +152,7 @@ impl Histogram {
     pub(crate) fn estimate_bits(&self) -> u64 {
         let mut cost = 0u64;
         for i in 0..5 {
-            cost = cost.wrapping_add(population_cost(self.population(i)).0);
+            cost = cost.wrapping_add(population_cost(self.population(i)));
         }
         cost.wrapping_add(
             u64::from(
@@ -159,10 +164,16 @@ impl Histogram {
 
     fn compute_cost(&mut self) {
         for i in 0..5 {
-            let (cost, trivial, used) = population_cost(self.population(i));
-            self.costs[i] = cost;
-            self.trivial_symbol[i] = trivial;
-            self.is_used[i] = used;
+            let p = self.population(i);
+            let (e, tree) = population_entropy(p);
+            self.summaries[i] = OnceCell::from(PopulationSummary::new(e, tree, p));
+            self.costs[i] = bits_entropy_refine(&e).wrapping_add(tree);
+            self.trivial_symbol[i] = if e.nonzeros == 1 {
+                e.nonzero_code as u16
+            } else {
+                NON_TRIVIAL_SYM
+            };
+            self.is_used[i] = e.nonzeros != 0;
         }
         self.bit_cost = self.costs[LITERAL]
             .wrapping_add(self.costs[RED])
@@ -182,33 +193,98 @@ fn initial_huffman_cost() -> u64 {
     huffman_code_of_huffman_code_size - div_round(91i64 << LOG_2_PRECISION_BITS, 10) as u64
 }
 
+const SYMBOL_COST: [i64; 2] = [240, 720];
+const RUN_COST: [i64; 2] = [1600, 2640];
+
 fn final_huffman_cost(stats: &Streaks) -> u64 {
-    let retval = initial_huffman_cost();
-    let mut retval_extra = (stats.counts[0] as u32)
-        .wrapping_mul(1600)
-        .wrapping_add(240u32.wrapping_mul(stats.streaks[0][1] as u32));
-    retval_extra = retval_extra
-        .wrapping_add((stats.counts[1] as u32).wrapping_mul(2640))
-        .wrapping_add(720u32.wrapping_mul(stats.streaks[1][1] as u32));
-    retval_extra = retval_extra.wrapping_add(1840u32.wrapping_mul(stats.streaks[0][0] as u32));
-    retval_extra = retval_extra.wrapping_add(3360u32.wrapping_mul(stats.streaks[1][0] as u32));
-    retval.wrapping_add(u64::from(retval_extra) << (LOG_2_PRECISION_BITS - 10))
+    let mut cost = 0i64;
+    for i in 0..2 {
+        let [short, long] = stats.streaks[i];
+        cost += SYMBOL_COST[i] * i64::from(short + long)
+            + RUN_COST[i] * i64::from(stats.counts[i] + short);
+    }
+    initial_huffman_cost() + ((cost as u64) << (LOG_2_PRECISION_BITS - 10))
 }
 
-/// `PopulationCost`: (cost, trivial symbol, is used).
-fn population_cost(population: &[u32]) -> (u64, u16, bool) {
-    let (e, stats) = get_entropy_unrefined(population);
-    let trivial = if e.nonzeros == 1 {
-        e.nonzero_code as u16
-    } else {
-        NON_TRIVIAL_SYM
-    };
-    let used = stats.streaks[1][0] != 0 || stats.streaks[1][1] != 0;
-    (
-        bits_entropy_refine(&e).wrapping_add(final_huffman_cost(&stats)),
-        trivial,
-        used,
-    )
+fn population_entropy(population: &[u32]) -> (BitEntropy, u64) {
+    let (bits, streaks) = get_entropy_unrefined(population);
+    (bits, final_huffman_cost(&streaks))
+}
+
+fn population_cost(population: &[u32]) -> u64 {
+    let (bits, tree_cost) = population_entropy(population);
+    bits_entropy_refine(&bits).wrapping_add(tree_cost)
+}
+
+const SPARSE_LIMIT: usize = 8;
+
+#[derive(Clone)]
+struct PopulationSummary {
+    bits: BitEntropy,
+    tree_cost: u64,
+    indices: [u16; SPARSE_LIMIT],
+}
+
+impl PopulationSummary {
+    fn new(bits: BitEntropy, tree_cost: u64, counts: &[u32]) -> Self {
+        let mut indices = [0; SPARSE_LIMIT];
+        if bits.nonzeros == 1 {
+            indices[0] = bits.nonzero_code as u16;
+        } else if (2..=SPARSE_LIMIT as i32).contains(&bits.nonzeros) {
+            for (entry, i) in indices
+                .iter_mut()
+                .zip((0..counts.len()).filter(|&i| counts[i] != 0))
+            {
+                *entry = i as u16;
+            }
+        }
+        Self {
+            bits,
+            tree_cost,
+            indices,
+        }
+    }
+
+    fn of(h: &Histogram, plane: usize) -> &Self {
+        h.summaries[plane].get_or_init(|| {
+            let p = h.population(plane);
+            let (e, tree) = population_entropy(p);
+            Self::new(e, tree, p)
+        })
+    }
+
+    fn adding(&self, base: &[u32], other: &[u32], indices: &[u16]) -> u64 {
+        let mut bits = self.bits;
+        let mut tree_delta = 0i64;
+        let mut logs = fast_slog2(bits.sum).wrapping_sub(bits.entropy);
+        for &i in indices {
+            let i = usize::from(i);
+            let old = base[i];
+            let new = old + other[i];
+            bits.sum += other[i];
+            bits.max_val = bits.max_val.max(new);
+            if old == 0 {
+                bits.nonzeros += 1;
+                tree_delta += SYMBOL_COST[1] - SYMBOL_COST[0];
+            }
+            logs = logs
+                .wrapping_add(fast_slog2(new))
+                .wrapping_sub(fast_slog2(old));
+            let left = (i.saturating_sub(4)..i).rev().map(|j| base[j] + other[j]);
+            let right = base[i + 1..].iter().take(4).copied();
+            let join = |value| {
+                let l = left.clone().take_while(|&v| v == value).count();
+                let r = right.clone().take_while(|&v| v == value).count();
+                let charge = |n: usize| if n <= 3 { n as i64 } else { 1 };
+                (charge(l + r + 1) - charge(l) - charge(r)) * RUN_COST[usize::from(value != 0)]
+            };
+            tree_delta += join(new) - join(old);
+        }
+        bits.entropy = fast_slog2(bits.sum).wrapping_sub(logs);
+        bits_entropy_refine(&bits)
+            .wrapping_add(self.tree_cost)
+            .wrapping_add_signed(tree_delta << (LOG_2_PRECISION_BITS - 10))
+    }
 }
 
 fn get_combined_entropy(h1: &Histogram, h2: &Histogram, index: usize) -> u64 {
@@ -222,6 +298,16 @@ fn get_combined_entropy(h1: &Histogram, h2: &Histogram, index: usize) -> u64 {
         } else {
             h2.costs[index]
         };
+    }
+    let s1 = PopulationSummary::of(h1, index);
+    let s2 = PopulationSummary::of(h2, index);
+    let (base, a, small, b) = if s1.bits.nonzeros > s2.bits.nonzeros {
+        (s1, h1, s2, h2)
+    } else {
+        (s2, h2, s1, h1)
+    };
+    if let Some(indices) = small.indices.get(..small.bits.nonzeros as usize) {
+        return base.adding(a.population(index), b.population(index), indices);
     }
     let (e, stats) = get_combined_entropy_unrefined(h1.population(index), h2.population(index));
     bits_entropy_refine(&e).wrapping_add(final_huffman_cost(&stats))
@@ -259,6 +345,7 @@ fn get_combined_histogram_entropy(
 
 /// `HistogramAdd(h1, hout, hout)`.
 fn histogram_add_into(h1: &Histogram, hout: &mut Histogram) {
+    hout.summaries = Default::default();
     for i in 0..5 {
         if h1.is_used[i] {
             let p1 = h1.population(i);
@@ -283,6 +370,7 @@ fn histogram_add_into(h1: &Histogram, hout: &mut Histogram) {
 
 /// `HistogramAdd(h1, h2, hout)` with three distinct histograms.
 fn histogram_add(h1: &Histogram, h2: &Histogram, hout: &mut Histogram) {
+    hout.summaries = Default::default();
     for i in 0..5 {
         let (p1, p2) = (h1.population(i), h2.population(i));
         let pout = hout.population_mut(i);
@@ -817,4 +905,35 @@ pub(crate) fn get_histo_image_symbols(
     }
     remap(&orig, &mut image, histogram_symbols);
     image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_merges_cost_the_same_as_the_combined_counts() {
+        for value in [0, 1, 2] {
+            for left in 0..=5 {
+                for right in 0..=5 {
+                    let mut base = vec![value; left + 1 + right];
+                    base[left] = 1;
+                    let (bits, tree) = population_entropy(&base);
+                    let summary = PopulationSummary::new(bits, tree, &base);
+                    for distance in 0..=right {
+                        let mut other = vec![0; base.len()];
+                        other[left] += 1;
+                        other[left + distance] += 1;
+                        let changed = [left as u16, (left + distance) as u16];
+                        let indices = &changed[..1 + usize::from(distance != 0)];
+                        let merged: Vec<_> = base.iter().zip(&other).map(|(a, b)| a + b).collect();
+                        assert_eq!(
+                            summary.adding(&base, &other, indices),
+                            population_cost(&merged)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
