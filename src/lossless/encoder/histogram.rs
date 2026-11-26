@@ -175,10 +175,6 @@ impl Histogram {
         self.bit_cost = bit_cost;
         self.costs = *costs;
     }
-
-    fn is_empty(&self) -> bool {
-        !self.is_used.iter().any(|&u| u)
-    }
 }
 
 fn initial_huffman_cost() -> u64 {
@@ -668,19 +664,36 @@ fn combine_stochastic(histograms: &mut Vec<Histogram>, min_cluster_size: usize) 
     histograms.len() <= min_cluster_size
 }
 
+pub(crate) struct TileHistograms {
+    indices: Vec<usize>,
+    histograms: Vec<Histogram>,
+    cache_bits: u32,
+}
+
+impl TileHistograms {
+    pub(crate) fn tile_mut(&mut self, tile: usize) -> &mut Histogram {
+        let index = &mut self.indices[tile];
+        if *index == usize::MAX {
+            *index = self.histograms.len();
+            self.histograms.push(Histogram::new(self.cache_bits));
+        }
+        &mut self.histograms[*index]
+    }
+}
+
 /// `HistogramRemap`: the best cluster for each tile, and the clusters rebuilt from them.
-fn remap(orig: &[Histogram], orig_used: &[bool], out: &mut [Histogram], symbols: &mut [u32]) {
+fn remap(orig: &TileHistograms, out: &mut [Histogram], symbols: &mut [u32]) {
     let out_size = out.len();
     if out_size > 1 {
-        for i in 0..orig.len() {
-            if !orig_used[i] {
+        for (i, &index) in orig.indices.iter().enumerate() {
+            let Some(h) = orig.histograms.get(index) else {
                 symbols[i] = symbols[i - 1];
                 continue;
-            }
+            };
             let mut best_out = 0;
             let mut best_bits = i64::MAX;
             for (k, o) in out.iter().enumerate() {
-                if let Some(cur_bits) = histogram_add_thresh(o, &orig[i], best_bits) {
+                if let Some(cur_bits) = histogram_add_thresh(o, h, best_bits) {
                     best_bits = cur_bits;
                     best_out = k;
                 }
@@ -688,16 +701,15 @@ fn remap(orig: &[Histogram], orig_used: &[bool], out: &mut [Histogram], symbols:
             symbols[i] = best_out as u32;
         }
     } else {
-        symbols[..orig.len()].fill(0);
+        symbols[..orig.indices.len()].fill(0);
     }
     for o in out.iter_mut() {
         o.zero();
     }
-    for i in 0..orig.len() {
-        if !orig_used[i] {
-            continue;
+    for (&index, &symbol) in orig.indices.iter().zip(symbols.iter()) {
+        if let Some(h) = orig.histograms.get(index) {
+            histogram_add_into(h, &mut out[symbol as usize]);
         }
-        histogram_add_into(&orig[i], &mut out[symbols[i] as usize]);
     }
 }
 
@@ -727,7 +739,7 @@ pub(crate) fn fill_from_refs(
     refs: impl IntoIterator<Item = PixOrCopy>,
     xsize: u32,
     histogram_bits: u32,
-    histos: &mut [Histogram],
+    histos: &mut TileHistograms,
 ) {
     let histo_xsize = if histogram_bits > 0 {
         sub_sample_size(xsize, histogram_bits)
@@ -737,7 +749,7 @@ pub(crate) fn fill_from_refs(
     let (mut x, mut y) = (0u32, 0u32);
     for v in refs {
         let ix = ((y >> histogram_bits) * histo_xsize + (x >> histogram_bits)) as usize;
-        histos[ix].add_single(&v, None);
+        histos.tile_mut(ix).add_single(&v, None);
         x += u32::from(v.len);
         while x >= xsize {
             x -= xsize;
@@ -750,7 +762,7 @@ pub(crate) fn fill_from_refs(
 pub(crate) fn get_histo_image_symbols(
     xsize: u32,
     ysize: u32,
-    fill: impl FnOnce(&mut [Histogram]),
+    fill: impl FnOnce(&mut TileHistograms),
     quality: i32,
     low_effort: bool,
     histogram_bits: u32,
@@ -768,18 +780,16 @@ pub(crate) fn get_histo_image_symbols(
         1
     };
     let raw_size = (histo_xsize * histo_ysize) as usize;
-    let mut orig = vec![Histogram::new(cache_bits); raw_size];
-    for h in orig.iter_mut() {
-        h.zero();
-    }
+    let mut orig = TileHistograms {
+        indices: vec![usize::MAX; raw_size],
+        histograms: Vec::with_capacity(raw_size),
+        cache_bits,
+    };
     fill(&mut orig);
-    let mut orig_used = vec![true; raw_size];
-    let mut image: Vec<Histogram> = Vec::new();
-    for (i, h) in orig.iter_mut().enumerate() {
-        h.compute_cost();
-        if h.is_empty() {
-            orig_used[i] = false;
-        } else {
+    let mut image = Vec::with_capacity(orig.histograms.len());
+    for &index in &orig.indices {
+        if let Some(h) = orig.histograms.get_mut(index) {
+            h.compute_cost();
             image.push(h.clone());
         }
     }
@@ -805,6 +815,6 @@ pub(crate) fn get_histo_image_symbols(
             combine_greedy(&mut image);
         }
     }
-    remap(&orig, &orig_used, &mut image, histogram_symbols);
+    remap(&orig, &mut image, histogram_symbols);
     image
 }

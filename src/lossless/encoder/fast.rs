@@ -9,7 +9,7 @@ use super::backward_refs::{
 };
 use super::bit_writer::BitWriter;
 use super::entropy::{prefix_encode, sub_sample_size};
-use super::histogram::Histogram;
+use super::histogram::TileHistograms;
 use super::huffman::HuffmanTreeCode;
 
 /// The plane codes of the distances 1 and `xsize`.
@@ -136,13 +136,13 @@ pub(crate) fn count(
     width: u32,
     histo_bits: u32,
     copies: &[Copy],
-    histos: &mut [Histogram],
+    histos: &mut TileHistograms,
 ) {
     let histo_xsize = sub_sample_size(width, histo_bits);
     let index = |x: u32, y: u32| ((y >> histo_bits) * histo_xsize + (x >> histo_bits)) as usize;
     walk(argb, width, histo_bits, copies, |run| match run {
         Run::Literals(x, y, pixels) => {
-            let h = &mut histos[index(x, y)];
+            let h = histos.tile_mut(index(x, y));
             let green = &mut h.literal[..256];
             for &p in pixels {
                 h.alpha[(p >> 24) as usize] += 1;
@@ -151,9 +151,9 @@ pub(crate) fn count(
                 h.blue[(p & 0xff) as usize] += 1;
             }
         }
-        Run::Copy(x, y, code, len) => {
-            histos[index(x, y)].add_single(&PixOrCopy::copy(code, len), None)
-        }
+        Run::Copy(x, y, code, len) => histos
+            .tile_mut(index(x, y))
+            .add_single(&PixOrCopy::copy(code, len), None),
     });
 }
 
