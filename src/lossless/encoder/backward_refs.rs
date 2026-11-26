@@ -322,7 +322,9 @@ impl HashChain {
                 iter_max,
                 low_effort,
             );
-            if base_position >= 2 {
+            if a.pos < a.min_pos || a.best_length == a.max_len {
+                apply(ol, argb, &mut base_position, a.best_length, a.best_distance);
+            } else if base_position >= 2 {
                 let mut b = Walk::start(
                     ol,
                     argb,
@@ -410,29 +412,7 @@ fn fill_single(
             }
             pos = ol[p] as i32;
         }
-        let mut max_base_position = base_position;
-        loop {
-            ol[base_position as usize] = (best_distance << MAX_LENGTH_BITS) | best_length as u32;
-            base_position -= 1;
-            if best_distance == 0 || base_position == 0 {
-                break;
-            }
-            if base_position < best_distance
-                || argb[(base_position - best_distance) as usize] != argb[base_position as usize]
-            {
-                break;
-            }
-            if best_length == MAX_LENGTH as usize
-                && best_distance != 1
-                && base_position + MAX_LENGTH < max_base_position
-            {
-                break;
-            }
-            if best_length < MAX_LENGTH as usize {
-                best_length += 1;
-                max_base_position = base_position;
-            }
-        }
+        apply(ol, argb, &mut base_position, best_length, best_distance);
     }
 }
 
@@ -628,29 +608,37 @@ fn apply(
     mut best_length: usize,
     best_distance: u32,
 ) {
-    let mut max_base_position = *base_position;
-    loop {
-        ol[*base_position as usize] = (best_distance << MAX_LENGTH_BITS) | best_length as u32;
-        *base_position -= 1;
-        if best_distance == 0 || *base_position == 0 {
-            break;
-        }
-        if *base_position < best_distance
-            || argb[(*base_position - best_distance) as usize] != argb[*base_position as usize]
-        {
-            break;
-        }
-        if best_length == MAX_LENGTH as usize
-            && best_distance != 1
-            && *base_position + MAX_LENGTH < max_base_position
-        {
-            break;
-        }
-        if best_length < MAX_LENGTH as usize {
-            best_length += 1;
-            max_base_position = *base_position;
-        }
+    let top = *base_position as usize;
+    let distance = best_distance as usize;
+    let code = best_distance << MAX_LENGTH_BITS;
+    ol[top] = code | best_length as u32;
+    *base_position -= 1;
+    if distance == 0 || top <= distance || argb[top - 1] != argb[top - distance - 1] {
+        return;
     }
+    let mut limit = top - distance;
+    if distance != 1 {
+        limit = limit.min(2 * MAX_LENGTH as usize - best_length);
+    }
+    let a = &argb[top - limit..top];
+    let b = &argb[top - distance - limit..top - distance];
+    let mut count = 0;
+    for (a, b) in a.rchunks_exact(8).zip(b.rchunks_exact(8)) {
+        if a != b {
+            break;
+        }
+        count += 8;
+    }
+    while count < limit && a[limit - 1 - count] == b[limit - 1 - count] {
+        count += 1;
+    }
+    let ramp = count.min(MAX_LENGTH as usize - best_length);
+    for slot in ol[top - ramp..top].iter_mut().rev() {
+        best_length += 1;
+        *slot = code | best_length as u32;
+    }
+    ol[top - count..top - ramp].fill(code | MAX_LENGTH);
+    *base_position -= count as u32;
 }
 
 #[inline]
