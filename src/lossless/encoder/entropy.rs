@@ -231,6 +231,16 @@ fn entropy_unrefined<const COMBINED: bool>(x: &[u32], y: &[u32]) -> (BitEntropy,
             }
             tail.fill(0);
         }
+        if *chunk == [0; 64] {
+            let mut changes = u64::from(v[0] != 0);
+            if base + 64 > n {
+                changes |= 1u64 << (n - base);
+            }
+            starts[k] = changes;
+            continue;
+        }
+        let (mut s, z) = run_masks(&v);
+        let chunk: &[u32; 64] = v[1..].try_into().unwrap();
         #[cfg(target_arch = "x86_64")]
         let stats = super::avx2::chunk_stats(chunk);
         #[cfg(not(target_arch = "x86_64"))]
@@ -239,6 +249,15 @@ fn entropy_unrefined<const COMBINED: bool>(x: &[u32], y: &[u32]) -> (BitEntropy,
             sum = sum.wrapping_add(s);
             max_val = max_val.max(m);
             entropy = entropy.wrapping_add(e);
+        } else if z.count_ones() <= 16 {
+            let mut pending = z;
+            while pending != 0 {
+                let value = chunk[pending.trailing_zeros() as usize];
+                pending &= pending - 1;
+                sum = sum.wrapping_add(value);
+                max_val = max_val.max(value);
+                entropy = entropy.wrapping_add(fast_slog2(value));
+            }
         } else {
             for &v in chunk.iter() {
                 sum = sum.wrapping_add(v);
@@ -248,7 +267,6 @@ fn entropy_unrefined<const COMBINED: bool>(x: &[u32], y: &[u32]) -> (BitEntropy,
                 entropy = entropy.wrapping_add(fast_slog2(v));
             }
         }
-        let (mut s, z) = run_masks(&v);
         if base + 64 > n {
             let end = n - base;
             s = (s & ((1u64 << end) - 1)) | (1u64 << end);
